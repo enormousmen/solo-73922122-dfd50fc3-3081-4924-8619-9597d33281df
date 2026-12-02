@@ -10,14 +10,16 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .engine import EngineConfig, EngineError, RadarAvoidanceEngine
+from .terminals import TerminalLayer
 
 app = FastAPI(
     title="无线接入点雷达避让演练 API",
     description=(
         "三信道 DFS 雷达避让模拟：雷达告警优先处理、封禁 10 秒、"
         "备用信道连续侦听 3 秒通过、8 秒内可切入、无合格信道则停发。"
+        "/simulation/batch 可选终端重连模式：跟踪终端发现/关联/收帧。"
     ),
-    version="1.0.0",
+    version="1.1.0",
 )
 
 
@@ -39,6 +41,10 @@ class ConfigRequest(BaseModel):
 class FrameInput(BaseModel):
     frame_id: int = Field(..., description="编号帧的帧号")
     payload: str | None = Field(default=None, description="可选载荷，仅回显用")
+    dest: str | int | None = Field(
+        default=None,
+        description="目的终端编号（仅 /simulation/batch 终端重连模式生效）",
+    )
 
 
 class TickRequest(BaseModel):
@@ -54,11 +60,26 @@ class TickRequest(BaseModel):
     )
 
 
+class BatchTickRequest(TickRequest):
+    scans: dict[str, int] | None = Field(
+        default=None,
+        description=(
+            "本秒各未关联终端扫描的信道（终端编号 -> 信道，每台终端每秒最多一个）；"
+            "仅终端重连模式生效，未安排的终端视为离开"
+        ),
+    )
+
+
 class BatchRequest(BaseModel):
     config: ConfigRequest | None = Field(
         default=None, description="演练配置；不传使用默认配置"
     )
-    ticks: list[TickRequest] = Field(..., min_length=1, description="按逻辑秒排列的输入")
+    ticks: list[BatchTickRequest] = Field(..., min_length=1, description="按逻辑秒排列的输入")
+    terminals: list[str | int] | None = Field(
+        default=None,
+        min_length=1,
+        description="终端编号列表；提供即启用终端重连模式（起初全部已关联）",
+    )
 
 
 # ----------------------------------------------------------------------
@@ -137,35 +158,62 @@ def get_state(at: int | None = None) -> dict[str, Any]:
 
 @app.post("/simulation/batch", tags=["演练"])
 def run_batch(req: BatchRequest) -> dict[str, Any]:
-    """一次性跑完一串逻辑秒（使用独立引擎，不影响 /simulation/ticks 的状态）。"""
+    """一次性跑完一串逻辑秒（使用独立引擎，不影响 /simulation/ticks 的状态）。
+
+    携带 ``terminals`` 时启用终端重连模式：逐秒跟踪各终端的发现/关联状态，
+    并在每帧结果上补充目的终端的收取情况与未收原因。
+    """
     engine = RadarAvoidanceEngine(_build_config(req.config))
-    results = [
-        engine.tick(
+    term_layer: TerminalLayer | None = None
+    if req.terminals is not None:
+        term_layer = TerminalLayer(
+            terminal_ids=req.terminals,
+            initial_channel=engine.config.initial_channel,
+            start_t=req.ticks[0].t,
+            valid_channels=engine.config.channels,
+        )
+    results = []
+    for tick in req.ticks:
+        frames = [f.model_dump() for f in tick.frames]
+        result = engine.tick(
             t=tick.t,
             radar_channels=list(tick.radar_channels),
-            frames=[f.model_dump() for f in tick.frames],
+            frames=frames,
             listen_channel=tick.listen_channel,
         )
-        for tick in req.ticks
-    ]
+        if term_layer is not None:
+            term_out = term_layer.process_second(
+                t=tick.t,
+                ap_channel=result["active_channel"],
+                stop_reason=result["stop_reason"],
+                scans=tick.scans,
+                frames=frames,
+                frame_results=result["frame_results"],
+            )
+            result["terminal_events"] = term_out["events"]
+            result["terminals"] = term_out["states"]
+        results.append(result)
     last_t = req.ticks[-1].t
-    return {
-        "ticks": results,
-        "summary": {
-            "frames_total": sum(len(r["frame_results"]) for r in results),
-            "frames_transmitted": sum(
-                1 for r in results for f in r["frame_results"] if f["transmitted"]
-            ),
-            "frames_held": sum(
-                1 for r in results for f in r["frame_results"] if not f["transmitted"]
-            ),
-            "stop_intervals": list(engine.stop_intervals),
-            "open_stop_interval": (
-                [engine.open_stop_start, last_t + 1]
-                if engine.open_stop_start is not None
-                else None
-            ),
-            "listen_seconds_by_channel": dict(engine.listen_seconds_by_channel),
-            "final_state": engine._state_snapshot(at=last_t),
-        },
+    summary: dict[str, Any] = {
+        "frames_total": sum(len(r["frame_results"]) for r in results),
+        "frames_transmitted": sum(
+            1 for r in results for f in r["frame_results"] if f["transmitted"]
+        ),
+        "frames_held": sum(
+            1 for r in results for f in r["frame_results"] if not f["transmitted"]
+        ),
+        "stop_intervals": list(engine.stop_intervals),
+        "open_stop_interval": (
+            [engine.open_stop_start, last_t + 1]
+            if engine.open_stop_start is not None
+            else None
+        ),
+        "listen_seconds_by_channel": dict(engine.listen_seconds_by_channel),
+        "final_state": engine._state_snapshot(at=last_t),
     }
+    if term_layer is not None:
+        summary["frames_received"] = sum(
+            1 for r in results for f in r["frame_results"] if f.get("received")
+        )
+        summary["terminals"] = term_layer.summary()
+    return {"ticks": results, "summary": summary}

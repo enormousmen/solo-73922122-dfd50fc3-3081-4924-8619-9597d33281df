@@ -5,6 +5,7 @@
   场景 A：备用信道连续侦听 3 秒通过 -> 当前信道被封 -> 同秒切入合格信道
   场景 B：告警与检查通过同秒 -> 告警优先，正在做的检查作废，需重新听满 3 秒
   场景 C：无合格信道停发 -> 侦听通过后自动恢复，并汇总停发区间与侦听时长
+  场景 D：终端重连模式 -> 停发后两台终端争用关联机会，逐台恢复收帧
 
 用法：python scripts/demo.py [BASE_URL]
 """
@@ -90,6 +91,29 @@ def main() -> None:
     }
     summary = show("batch：停发后听满 3 秒恢复", client.post("/simulation/batch", json=batch))
     print("\n>>> 汇总：", json.dumps(summary["summary"], ensure_ascii=False, indent=2))
+
+    # ------------------------------------------------------------------
+    # 场景 D：终端重连模式，两台终端争用关联机会
+    # ------------------------------------------------------------------
+    contention = {
+        "terminals": ["T1", "T2"],
+        "ticks": [
+            {"t": 0, "frames": [{"frame_id": 1, "dest": "T1"}, {"frame_id": 2, "dest": "T2"}]},
+            {"t": 1, "radar_channels": [1], "frames": [{"frame_id": 3, "dest": "T1"}]},
+            {
+                "t": 2,
+                "scans": {"T1": 2, "T2": 2},
+                "frames": [{"frame_id": 4, "dest": "T1"}, {"frame_id": 5, "dest": "T2"}],
+            },
+            {"t": 3, "scans": {"T2": 2}, "frames": [{"frame_id": 6, "dest": "T2"}]},
+            {"t": 4, "frames": [{"frame_id": 7, "dest": "T1"}, {"frame_id": 8, "dest": "T2"}]},
+        ],
+    }
+    out = show(
+        "batch：两台终端争用关联机会（t=1 停发 -> t=2 同时发现 -> 逐台关联）",
+        client.post("/simulation/batch", json=contention),
+    )
+    print("\n>>> 终端汇总：", json.dumps(out["summary"]["terminals"], ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
